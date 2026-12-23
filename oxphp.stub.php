@@ -12,17 +12,24 @@
  * Replace each call with set_time_limit($seconds). Both reset the
  * per-request execution timer to N seconds from now.
  *
+ * SPDX-License-Identifier: MIT
+ *
  * @package OxPHP
- * @version 0.7.0
+ * @version 0.18.0
  * @link https://github.com/oxphp/oxphp
  */
+
+namespace {
 
 // ═══════════════════════════════════════════════════════════════
 //  Global Functions
 // ═══════════════════════════════════════════════════════════════
 
 /**
- * Returns the HTTP Request object for the current request context.
+ * Returns an HTTP Request object for the current request context — a new one
+ * on every call, each with caches and an attributes container of its own.
+ * The object belongs to that request: called while another request is being
+ * served, every method throws NoActiveRequestException.
  *
  * The object is a lightweight proxy — data is fetched lazily from Rust
  * thread-local storage via FFI only when a method is called. No allocation
@@ -44,15 +51,24 @@ function oxphp_http_request(): \OxPHP\Http\RequestInterface {}
 /**
  * Check if PHP superglobals ($_GET, $_POST, etc.) are populated.
  *
- * When SUPERGLOBALS_ENABLED=false, the object API via oxphp_http_request()
- * is the only way to access request data.
+ * When SUPERGLOBALS_ENABLED=false, a request runs with $_GET empty and with
+ * $_SERVER holding only the four keys PHP registers itself (REQUEST_TIME,
+ * REQUEST_TIME_FLOAT, argc, argv). $_POST, $_FILES and $_COOKIE are built as
+ * usual, and so are php://input and the object API via oxphp_http_request():
+ * the setting only suppresses the two the server fills itself. It applies to
+ * requests; a worker's bootstrap and the `oxphp run` CLI role keep the
+ * $_SERVER they would have had without it.
  *
  * @return bool true if superglobals are enabled (default)
  *
  * @example
  * if (!oxphp_superglobals_enabled()) {
- *     // must use oxphp_http_request() for all request data
+ *     // what $_GET and the request keys of $_SERVER held is read here instead
  *     $request = oxphp_http_request();
+ *     $page   = $request->query('page', 1);
+ *     $uri    = $request->path();
+ *     $script = $request->scriptName();
+ *     $root   = oxphp_server_info()['document_root'];
  * }
  */
 function oxphp_superglobals_enabled(): bool {}
@@ -91,11 +107,21 @@ function oxphp_worker_id(): int {}
  * The request_time is a Unix timestamp with microsecond precision,
  * set before php_request_startup() for accurate timing.
  *
- * @return array{version: string, worker_id: int, request_time: float, worker_mode: bool}
+ * The document_root is the directory the server serves from, the value
+ * $_SERVER['DOCUMENT_ROOT'] carries in a request, including with
+ * SUPERGLOBALS_ENABLED=false and outside any request. With DOCUMENT_ROOT
+ * switched off it is the entry file's directory; under `oxphp run` it is null.
+ *
+ * The runtime_hooks list names the hook categories this process installed at
+ * startup ("sleep", "streams", "net", "curl"), empty when RUNTIME_HOOKS enabled
+ * none. It says the handlers were replaced, not that they suspend anything:
+ * outside a fiber they delegate to the builtins they replaced.
+ *
+ * @return array{version: string, worker_id: int, request_time: float, worker_mode: bool, document_root: ?string, runtime_hooks: list<string>}
  *
  * @example
  * $info = oxphp_server_info();
- * // ["version" => "0.1.0", "worker_id" => 3, "request_time" => 1740000000.123, "worker_mode" => false]
+ * // ["version" => "0.18.0", "worker_id" => 3, "request_time" => 1740000000.123, "worker_mode" => false, "document_root" => "/var/www/html/public", "runtime_hooks" => []]
  */
 function oxphp_server_info(): array {}
 
@@ -104,6 +130,10 @@ function oxphp_server_info(): array {}
  *
  * Any code after this call continues executing without blocking
  * the HTTP response. Similar to fastcgi_finish_request() in PHP-FPM.
+ * In streaming mode it ends the stream: the output not flushed yet goes out
+ * as its last chunk, without waiting for the client to read it. A request
+ * that has already failed, or that the server's drain has ended, has its
+ * stream cut short instead.
  *
  * Returns false if already called on this request.
  *
@@ -121,14 +151,16 @@ function oxphp_finish_request(): bool {}
  * Checks whether the server is running in worker mode.
  *
  * In worker mode, PHP boots once and handles multiple requests via
- * oxphp_worker(). In traditional mode, each request spawns a fresh
- * PHP process. Use this to conditionally enable worker-specific logic.
+ * oxphp_worker(). In traditional mode the same pooled worker threads serve
+ * every request, but each one is wrapped in a full PHP request startup and
+ * shutdown, so no userland state survives between them. Use this to
+ * conditionally enable worker-specific logic.
  *
  * @return bool true if running in worker mode
  *
  * @example
  * if (oxphp_is_worker()) {
- *     // persistent connections, shared state, etc.
+ *     // bootstrap state held across requests: DI container, route cache, etc.
  * }
  *
  * @see \OxPHP\Server\Worker::isWorkerMode() Object-oriented equivalent; both
@@ -139,8 +171,11 @@ function oxphp_is_worker(): bool {}
 /**
  * Checks whether the current request is in streaming mode.
  *
- * In streaming mode (SSE, chunked transfer), output is flushed
- * to the client immediately rather than buffered.
+ * In streaming mode each flush sends the output written since the last one to
+ * the client as a chunk, the first one with the headers. The request enters it
+ * at oxphp_stream_start(), at its first oxphp_stream_flush(), or when it sets
+ * Content-Type: text/event-stream; it is in streaming mode from then on,
+ * whether or not it has flushed anything yet.
  *
  * @return bool true if streaming mode is active
  *
@@ -153,14 +188,55 @@ function oxphp_is_worker(): bool {}
 function oxphp_is_streaming(): bool {}
 
 /**
+ * Puts the current request in streaming mode without sending anything.
+ *
+ * The status and headers go out with the request's first flush — flush(),
+ * oxphp_stream_flush(), oxphp_finish_request(), or the flush PHP makes after
+ * each write under ob_implicit_flush() — and each later flush sends the output
+ * written since as a chunk. Until then the request is answered as any other:
+ * header() and http_response_code() work until output first leaves PHP's
+ * output buffers, as under any server, and a request that ends or fails before
+ * its first flush gets an ordinary response, with its Content-Length, its
+ * compression, and the status a failure gives it.
+ *
+ * Use it for a response written as it is produced whose Content-Type is not
+ * text/event-stream, which starts streaming mode by itself: a CSV export, say.
+ * Once it is called the request counts as a stream when the server drains:
+ * rather than given the drain window, it is ended where an event stream would
+ * be — waiting at a suspension point in worker mode, or at its next flush.
+ *
+ * Calling it again does nothing. Returns false if oxphp_finish_request() was
+ * already called.
+ *
+ * @return bool true on success, false if the request is already finished
+ *
+ * @example
+ * oxphp_stream_start();
+ * header('Content-Type: text/csv');
+ * foreach ($rows as $row) {
+ *     echo implode(',', $row), "\n";
+ *     flush();
+ * }
+ */
+function oxphp_stream_start(): bool {}
+
+/**
  * Activate streaming mode and flush buffered output as a chunk to the client.
  *
- * On the first call, HTTP headers are sent immediately. Each subsequent call
- * flushes any output written since the last flush as a new chunk.
+ * The first flush of a stream sends its HTTP headers, after which header()
+ * has no effect and headers_sent() returns true. Each subsequent call flushes
+ * any output written since the last flush as a new chunk.
  *
  * Use this for Server-Sent Events (SSE), chunked transfer, or any real-time
- * streaming pattern. Streaming mode is also auto-activated when PHP sets
- * Content-Type: text/event-stream.
+ * streaming pattern. Streaming mode is also entered by oxphp_stream_start(),
+ * which sends nothing, and when PHP sets Content-Type: text/event-stream.
+ *
+ * A request that fails once the headers have gone out — a fatal error, or an
+ * exception that leaves the script (in worker mode, the worker closure), even
+ * one a set_exception_handler() handler then takes — has its transfer cut
+ * short so the client does not take it for complete: the HTTP/1.1 connection
+ * closes before the chunk that ends the body, the HTTP/2 stream is reset.
+ * exit() is not a failure and ends the stream as complete.
  *
  * Returns false if oxphp_finish_request() was already called.
  *
@@ -181,11 +257,21 @@ function oxphp_stream_flush(): bool {}
  * Cooperative sleep: suspends the current fiber to let other requests
  * proceed on this worker thread.
  *
- * When called inside a fiber (worker mode with multiplexing), the fiber
- * is suspended and a timer is registered. The scheduler resumes it after
- * the specified duration. Other requests can be handled in the meantime.
+ * When called inside a fiber (worker mode with multiplexing), and where a
+ * fiber switch is possible, the fiber is suspended and a timer is registered.
+ * The scheduler resumes it after the specified duration. Other requests can be
+ * handled in the meantime.
  *
  * When called outside a fiber (traditional mode), falls back to blocking usleep().
+ * So does a call made where a fiber switch is refused, which happens wherever
+ * leaving the current frame would be unsafe — among them inside a
+ * declare(ticks) handler, inside pcntl's signal dispatch, while the request's
+ * input is being built, inside a FILTER_CALLBACK reached from
+ * filter_input_array() given a definitions array, inside array_multisort() (in
+ * the code it runs as it compares, such as a __toString()), and inside the
+ * teardown walks that run destructors after a request has come apart — and
+ * one made inside a fiber a userland scheduler started (AMPHP, Revolt, a bare
+ * new Fiber), whose context OxPHP's scheduler cannot resume.
  *
  * @param float $seconds Duration to sleep in seconds (e.g. 0.5 for 500ms)
  * @return void
@@ -204,7 +290,9 @@ function oxphp_sleep(float $seconds): void {}
  * requests proceed on this worker thread.
  *
  * Identical to oxphp_sleep() but accepts microseconds as an integer.
- * Falls back to blocking usleep() when not inside a fiber.
+ * Falls back to blocking usleep() when not inside a fiber, and in the same
+ * contexts oxphp_sleep() names, where a fiber switch is refused or OxPHP does
+ * not own the context.
  *
  * @param int $microseconds Duration to sleep in microseconds
  * @return void
@@ -223,20 +311,32 @@ function oxphp_usleep(int $microseconds): void {}
  * Between requests, a soft reset cleans per-request state (output buffers,
  * headers, superglobals) without destroying the PHP heap. Bootstrap state
  * (autoloader, DI container, routes, variables in the outer scope) persists.
+ * $_ENV is excluded from that reset: with PHP's default auto_globals_jit=1 it
+ * holds for the life of the worker, so a value written there during a request
+ * is read by every later request on that worker and by any request
+ * multiplexed alongside it.
  *
- * Only available when WORKER_FILE env var is set. Returns true on graceful
- * shutdown (channel closed), or exits the loop on max_requests/max_memory
- * limits. Code after oxphp_worker() runs during shutdown.
+ * Only available in worker mode (WORKER_MODE_ENABLED=true with ENTRY_FILE).
+ * The loop exits when the server shuts down, when a dynamic pool
+ * (PHP_WORKERS=MIN:MAX) retires this worker after it has sat idle, when the
+ * application calls Worker::scheduleExit(), when the worker passes
+ * WORKER_MAX_MEMORY_MIB, when requests ended by a fatal error, a time limit or
+ * a cancellation have left it holding too much memory, or after three
+ * consecutive requests come apart — a fatal error in the handler being the
+ * usual one.
+ * Code after oxphp_worker() runs once the loop has exited, for any of those
+ * reasons and not only on shutdown.
  *
- * @param callable $handler Called for each request with fresh superglobals
- * @return bool true on graceful exit, false if not in worker mode
+ * @param callable $handler Called for each request with fresh superglobals —
+ *                          $_ENV excepted, as above
+ * @return bool true once the loop exits, false if not in worker mode
  *
  * @example
  * $app = new App();  // boot once
  * oxphp_worker(function () use ($app) {
  *     $app->handle();  // called per request
  * });
- * $app->terminate();  // graceful shutdown
+ * $app->terminate();  // worker teardown, on any of the exits above
  *
  * @see \OxPHP\Server\Worker::serve() Object-oriented equivalent. Both share
  *      the same dispatch loop and per-thread re-entry guard, but differ at
@@ -253,15 +353,17 @@ function oxphp_worker(callable $handler): bool {}
  * via `use` and arguments passed via ...$args are serialized on the source thread
  * and deserialized on the async worker thread (independent copies).
  *
- * Supported argument types: null, bool, int, float, string, array.
- * Resources and objects are rejected with E_WARNING.
+ * Arguments and `use` variables may be null, bool, int, float, string, array
+ * or OxPHP\Shared\* instances. A resource or any other object among them
+ * throws AsyncException.
  *
- * Requires ASYNC_WORKERS > 0. Returns false if the async pool is disabled or
- * the queue is full.
+ * Requires ASYNC_WORKERS > 0. Throws if the async pool is disabled or the
+ * task cannot be dispatched.
  *
- * @param \Closure $closure The closure to execute asynchronously
+ * @param \Closure $fn The closure to execute asynchronously
  * @param mixed ...$args Arguments serialized to the async worker thread
- * @return int|false Promise ID (positive integer) on success, false on failure
+ * @return int Promise ID (positive integer)
+ * @throws \OxPHP\Async\AsyncException If the pool is disabled, the task cannot be dispatched, or an argument or `use` variable is a resource or an object other than OxPHP\Shared\*
  *
  * @example
  * $p = oxphp_async(function(int $x, int $y): int {
@@ -269,7 +371,7 @@ function oxphp_worker(callable $handler): bool {}
  * }, 10, 20);
  * $result = oxphp_async_await($p); // 30
  */
-function oxphp_async(\Closure $closure, mixed ...$args): int|false {}
+function oxphp_async(\Closure $fn, mixed ...$args): int {}
 
 /**
  * Block until the async task completes and return its result.
@@ -281,7 +383,7 @@ function oxphp_async(\Closure $closure, mixed ...$args): int|false {}
  * automatically at request end (RSHUTDOWN) with a 5-second timeout.
  *
  * @param int $promise_id Promise ID returned by oxphp_async()
- * @param float|null $timeout Maximum seconds to wait, null = wait indefinitely
+ * @param float $timeout Maximum seconds to wait, 0.0 = wait indefinitely
  * @return mixed The return value of the closure
  *
  * @throws \OxPHP\Async\AsyncException If the closure threw an exception or called die()/exit()
@@ -298,7 +400,7 @@ function oxphp_async(\Closure $closure, mixed ...$args): int|false {}
  *     // task took longer than 2 seconds
  * }
  */
-function oxphp_async_await(int $promise_id, ?float $timeout = null): mixed {}
+function oxphp_async_await(int $promise_id, float $timeout = 0.0): mixed {}
 
 /**
  * Await multiple promises and return all results.
@@ -307,7 +409,7 @@ function oxphp_async_await(int $promise_id, ?float $timeout = null): mixed {}
  * associative array mapping each promise ID to its result value.
  *
  * @param int[] $promise_ids Array of promise IDs from oxphp_async()
- * @param float|null $timeout Per-promise timeout in seconds, null = no limit
+ * @param float $timeout Per-promise timeout in seconds, 0.0 = no limit
  * @return array<int, mixed> Map of promise ID => result value
  *
  * @throws \OxPHP\Async\AsyncException If any promise fails
@@ -320,7 +422,7 @@ function oxphp_async_await(int $promise_id, ?float $timeout = null): mixed {}
  * $results = oxphp_async_await_all([$p1, $p2, $p3]);
  * // [$p1 => 1, $p2 => 2, $p3 => 3]
  */
-function oxphp_async_await_all(array $promise_ids, ?float $timeout = null): array {}
+function oxphp_async_await_all(array $promise_ids, float $timeout = 0.0): array {}
 
 /**
  * Race multiple promises and return the first to complete.
@@ -332,7 +434,7 @@ function oxphp_async_await_all(array $promise_ids, ?float $timeout = null): arra
  * On timeout, all specified promises are cancelled and cannot be awaited.
  *
  * @param int[] $promise_ids Array of promise IDs from oxphp_async()
- * @param float|null $timeout Overall timeout in seconds, null = no limit
+ * @param float $timeout Overall timeout in seconds, 0.0 = no limit
  * @return array{id: int, value: mixed} The winning promise ID and its result
  *
  * @throws \OxPHP\Async\AsyncException If the winning promise threw an exception
@@ -345,7 +447,7 @@ function oxphp_async_await_all(array $promise_ids, ?float $timeout = null): arra
  * // ['id' => $p2, 'value' => ...] (whichever finished first)
  * $other = oxphp_async_await($p1); // non-winner still awaitable
  */
-function oxphp_async_await_race(array $promise_ids, ?float $timeout = null): array {}
+function oxphp_async_await_race(array $promise_ids, float $timeout = 0.0): array {}
 
 /**
  * Wait for the first FULFILLED promise (analog of JavaScript Promise.any).
@@ -363,7 +465,7 @@ function oxphp_async_await_race(array $promise_ids, ?float $timeout = null): arr
  * trail, not a queue of resumable work.
  *
  * @param int[]      $promise_ids Array of promise IDs from oxphp_async()
- * @param float|null $timeout     Overall timeout in seconds; null = no limit
+ * @param float      $timeout     Overall timeout in seconds; 0.0 = no limit
  * @return array{id: int, value: mixed} The first-fulfilled promise's id and result
  *
  * @throws \OxPHP\Async\AggregateAsyncException If every promise rejects
@@ -387,13 +489,14 @@ function oxphp_async_await_race(array $promise_ids, ?float $timeout = null): arr
  *     // Audit-only: these ids are no longer awaitable.
  * }
  */
-function oxphp_async_await_any(array $promise_ids, ?float $timeout = null): array {}
+function oxphp_async_await_any(array $promise_ids, float $timeout = 0.0): array {}
 
 /**
  * Register a PHP class as an attribute-based decorator.
  *
- * The class must implement OxPHP\Decorator\AttributeInterface and be
- * marked with #[Attribute(...)]. Once registered, any function, method,
+ * The class must be a concrete class (not abstract, not an enum), implement
+ * OxPHP\Decorator\AttributeInterface and be marked with #[Attribute(...)].
+ * Once registered, any function, method,
  * or class annotated with this attribute will have before()/after()
  * called around each invocation.
  *
@@ -409,6 +512,8 @@ function oxphp_async_await_any(array $promise_ids, ?float $timeout = null): arra
  * function handle_request(): void { ... }
  */
 function oxphp_register_decorator(string $class): bool {}
+
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  OxPHP\Http — Request Object API
@@ -470,14 +575,40 @@ namespace OxPHP\Http {
         // ── Query Parameters ($_GET replacement) ──
 
         /**
-         * Access query string parameters.
+         * Access query string parameters, parsed as PHP parses them for
+         * $_GET, whether or not SUPERGLOBALS_ENABLED or variables_order has
+         * PHP fill $_GET.
          *
-         * Supports bracket notation: ?a[]=1&a[]=2 → ['a' => ['1', '2']].
-         * Bridge returns flat pairs; bracket parsing happens on PHP side.
+         * The query string goes through the parser parse_str() uses, the one
+         * PHP builds $_GET with. ?a[]=1&a[]=2 is the list ["1", "2"],
+         * ?f[s]=x nests, a repeated name holds its last value, and "." and
+         * " " in a name become "_", so ?a.b=1 is read as query('a_b').
+         * max_input_vars, max_input_nesting_level, arg_separator.input and
+         * the filter extension's default filter apply as they do to $_GET.
+         *
+         * When PHP fills $_GET (SUPERGLOBALS_ENABLED and a G in
+         * variables_order, both the default), this is the array it built
+         * when the request started, as it was then: a write to $_GET does
+         * not reach it, and nothing is parsed or warned about again.
+         *
+         * Otherwise the string is parsed here, and the parse raises the
+         * warnings parse_str() raises, through the script's error handler:
+         * past max_input_vars, and past max_input_nesting_level when
+         * display_errors is off. A handler that throws makes this call
+         * throw, and the client decides whether either limit is passed: a
+         * query string of a few hundred bytes nests past the default. To
+         * have the warning reported as with no handler installed, make the
+         * first call under a handler that returns false.
+         *
+         * A call that finds no array cached on this Request object takes or
+         * parses one and caches it as it returns; a call the handler makes
+         * throw caches nothing. A second oxphp_http_request() has a cache of
+         * its own.
          *
          * @param string|null $key Specific key, or null for all params
          * @param mixed $default Returned when key is absent
-         * @return mixed Array of all params, or single value, or $default
+         * @return mixed Array of all params, or one param (a string or an
+         *               array), or $default
          */
         public function query(?string $key = null, mixed $default = null): mixed;
 
@@ -488,14 +619,34 @@ namespace OxPHP\Http {
          *
          * - application/x-www-form-urlencoded → array
          * - multipart/form-data → array
-         * - application/json → decoded array/object (null on invalid JSON)
-         * - other Content-Type → null
+         * - application/json → whatever the body decodes to: an array for a
+         *   JSON object or list, and a string, int, float or bool for a
+         *   top-level scalar. Objects decode to arrays, never to stdClass.
+         * - invalid JSON, a JSON null body, an empty body, any other
+         *   Content-Type → null
          *
-         * Not tied to HTTP method — works with POST, PUT, PATCH, etc.
-         * Parsed result is cached per request. Parsing happens in Rust.
+         * A JSON or urlencoded body is read on any method that carries one.
+         * On POST a form body is the $_POST PHP built, name mangling,
+         * max_input_vars and all (only with 'P' in variables_order, the
+         * default), and later writes to $_POST do not show here. PHP builds
+         * $_POST for POST alone, so on any other method a urlencoded body goes
+         * through the parser parse_str() uses and $_POST stays empty, while a
+         * multipart body arrives as an empty array and is left for
+         * request_parse_body().
+         *
+         * json_last_error() is left as it was, whether or not the body parses.
+         *
+         * $default stands in for null, the one result that means "nothing to
+         * return"; a body of false is a value and comes back as false. With a
+         * $key on a body that decoded to a scalar there is nothing to look up,
+         * so $default comes back.
+         *
+         * Parsed result is cached on the Request object it was called on; a
+         * second oxphp_http_request() has a cache of its own.
          *
          * @param string|null $key Specific key, or null for full body
-         * @param mixed $default Returned when key is absent
+         * @param mixed $default Returned when the key is absent, or when the
+         *                       body parsed to null
          * @return mixed Parsed body or single value or $default
          */
         public function payload(?string $key = null, mixed $default = null): mixed;
@@ -508,6 +659,8 @@ namespace OxPHP\Http {
          * Returns the raw value as-is. For multi-value headers (Accept,
          * X-Forwarded-For), the full string is returned:
          * "text/html,application/xhtml+xml,application/xml;q=0.9"
+         *
+         * A header sent with an empty value returns "", not $default.
          *
          * @param string $name Header name
          * @param string|null $default Returned when header is absent
@@ -532,7 +685,14 @@ namespace OxPHP\Http {
          */
         public function cookie(string $name, ?string $default = null): ?string;
 
-        /** All cookies as name => value array. */
+        /**
+         * All cookies as name => value array.
+         *
+         * Of two cookies with one name the first is kept, as $_COOKIE does
+         * for a name without brackets.
+         * Parsing stops after max_input_vars cookies, the limit PHP applies
+         * to $_COOKIE.
+         */
         public function cookies(): array;
 
         // ── Raw Body (php://input replacement) ──
@@ -548,6 +708,7 @@ namespace OxPHP\Http {
         /**
          * Get a single uploaded file by field name.
          * For array fields (name="photos[]"), returns the first file.
+         * Returns a new object on every call, even for the same field.
          *
          * @return UploadedFileInterface|null The file or null if not found
          */
@@ -558,6 +719,7 @@ namespace OxPHP\Http {
          *
          * Without argument: all files as a flat UploadedFileInterface[] array.
          * With name: all files for that field (supports name="photos[]").
+         * Builds new objects on every call.
          *
          * @param string|null $name Field name filter, or null for all
          * @return UploadedFileInterface[]
@@ -569,10 +731,56 @@ namespace OxPHP\Http {
         /** Client IP address (REMOTE_ADDR). */
         public function ip(): string;
 
+        /**
+         * Client port (REMOTE_PORT). When TRUSTED_PROXIES takes the address
+         * from a forwarding header, the port comes from the same entry, and
+         * is 0 when that entry carries none.
+         */
+        public function remotePort(): int;
+
+        // ── Script ──
+
+        /**
+         * The script's path under the document root, as SCRIPT_NAME and
+         * DOCUMENT_URI carry it. PHP_SELF is
+         * scriptName() . (pathInfo() ?? '').
+         */
+        public function scriptName(): string;
+
+        /** The script's absolute path on disk (SCRIPT_FILENAME). */
+        public function scriptFilename(): string;
+
+        /**
+         * The rest of the URI path after the script name, percent-decoded
+         * (PATH_INFO): "/news" for /index.php/news, null when there is none.
+         * On a request PHP_DENY_PATHS or .oxphpdeny sent to the
+         * PHP_DENY_FALLBACK script, the denied path, which $_SERVER also
+         * carries as OXPHP_DENIED_PATH.
+         */
+        public function pathInfo(): ?string;
+
+        /**
+         * The pattern that sent this request to the PHP_DENY_FALLBACK script
+         * (OXPHP_DENIED_PATTERN); null on any other request.
+         */
+        public function deniedPattern(): ?string;
+
+        // ── Tracing ──
+
+        /**
+         * The request's W3C trace context: the ids $_SERVER carries as
+         * OXPHP_TRACE_ID, OXPHP_SPAN_ID and OXPHP_PARENT_SPAN_ID, and the
+         * traceparent it carries as OXPHP_TRACEPARENT. Null when
+         * trace context is off: it is on with TRACE_CONTEXT=true or
+         * OTEL_ENABLED=true. A new object on every call.
+         */
+        public function traceContext(): ?TraceContextInterface;
+
         // ── Timing ──
 
         /**
-         * Request start timestamp.
+         * When a PHP worker took this request, as $_SERVER['REQUEST_TIME_FLOAT'].
+         * Time spent waiting for a free worker is not included.
          *
          * @param bool $asFloat true for float with sub-second precision
          * @return int|float Unix timestamp
@@ -584,8 +792,10 @@ namespace OxPHP\Http {
         /**
          * Mutable key-value container for middleware enrichment.
          *
-         * Per-request, shared between Fibers on the same thread.
-         * The Attributes object is created on first call and cached.
+         * Created on first call and cached on THIS object. oxphp_http_request()
+         * returns a new Request every call, each with a container of its own,
+         * so the container is shared exactly as far as this object is passed —
+         * a Fiber handed it included.
          */
         public function attributes(): AttributesInterface;
 
@@ -609,10 +819,22 @@ namespace OxPHP\Http {
      */
     interface SessionInterface
     {
-        /** Current session ID (session_id()). */
+        /**
+         * Current session ID, as session_id() returns it.
+         *
+         * If session_id is listed in disable_functions, returns '' with a
+         * warning; a function the application declares under that name is
+         * not called.
+         */
         public function id(): string;
 
-        /** Current session name (session_name()). */
+        /**
+         * Current session name, as session_name() returns it.
+         *
+         * If session_name is listed in disable_functions, returns '' with a
+         * warning; a function the application declares under that name is
+         * not called.
+         */
         public function name(): string;
 
         /**
@@ -636,8 +858,12 @@ namespace OxPHP\Http {
      *
      * type() detects MIME from file contents (magic bytes), not from the
      * client-provided Content-Type which can be spoofed. The detected type
-     * is cached on first call. moveTo() automatically calls type() before
-     * moving to ensure the cache is populated.
+     * is kept on the object type() was called on. Request::file() and
+     * Request::files() return new objects on every call, and each of them
+     * reads the file again on its first type() call, so hold the object if
+     * you need the type more than once. After moveTo(), the object that moved
+     * the file reads it at its new path unless it keeps a type from before the
+     * move; a type() call that threw keeps none.
      */
     interface UploadedFileInterface
     {
@@ -650,8 +876,25 @@ namespace OxPHP\Http {
         /**
          * MIME type detected from file contents (magic bytes).
          *
-         * Cached on first call. Returns "application/octet-stream" if
-         * detection fails. moveTo() auto-calls type() before moving.
+         * The first call reads the file and keeps the result on this object;
+         * later calls return it without reading again. Returns
+         * "application/octet-stream" if detection fails, and keeps that answer
+         * too: later calls return it without a warning. A call that throws
+         * instead (see below) keeps nothing, and the next call reads the file
+         * again. Once a moveTo() on this object has succeeded, a call that
+         * reads the file reads it at the destination. Detection fails, for
+         * one, on another object for the same upload that keeps no type from
+         * before the move, where mime_content_type() also raises a warning for
+         * the missing file.
+         *
+         * Detection needs mime_content_type() from ext/fileinfo. Without it —
+         * the extension not loaded, or the function listed in
+         * disable_functions — every call that would read the file raises a
+         * warning and returns "application/octet-stream" without keeping it;
+         * OxPHP also logs one line about it per process.
+         *
+         * Under an error handler that turns warnings into exceptions, a call
+         * that warns throws instead of returning.
          */
         public function type(): string;
 
@@ -670,20 +913,69 @@ namespace OxPHP\Http {
         /**
          * Move the uploaded file to a destination path.
          *
-         * Automatically calls type() before moving to cache MIME detection.
-         * Returns false if the file is not valid or the move fails.
+         * Moves it with move_uploaded_file() and does not detect its type.
+         * Unless this object keeps a type from before the move — a type() call
+         * that threw keeps none — type() reads the file at $destination afterwards:
+         * for a local path, the moved file, by the absolute path the move put
+         * it at, whatever the working directory is later; for a stream-wrapper
+         * URL, whatever the wrapper returns when the URL is opened again —
+         * "application/octet-stream" where it cannot open the URL for reading
+         * or stat it. For such destinations, call type() before moveTo(). A
+         * data: URL is never decoded: the move renames to it as a local file
+         * name, which type() reads, or, where that fails, copies to the URL,
+         * which takes no writes — only an empty upload gets through, with
+         * nothing written, and type() finds no file.
+         * Returns false if the file is not valid or the move fails. A valid
+         * file is also not moved, with false and a warning, if
+         * move_uploaded_file is listed in disable_functions; a function the
+         * application declares under that name is not called.
          *
-         * @param string $path Destination file path
+         * @param string $destination Destination file path
          * @return bool true on success
          */
-        public function moveTo(string $path): bool;
+        public function moveTo(string $destination): bool;
+    }
+
+    /**
+     * A request's W3C trace context ids, fixed when the request arrived. The
+     * object holds the values themselves, so it reads the same after the
+     * request has ended.
+     */
+    interface TraceContextInterface
+    {
+        /**
+         * 32 lowercase hex chars: the trace id of the incoming traceparent,
+         * or a new one when no valid traceparent came in.
+         */
+        public function traceId(): string;
+
+        /** 16 lowercase hex chars: the span this server opened for the request. */
+        public function spanId(): string;
+
+        /**
+         * The span id of the incoming traceparent; null when no valid one
+         * came in, where OXPHP_PARENT_SPAN_ID carries "".
+         */
+        public function parentSpanId(): ?string;
+
+        /**
+         * The traceparent to send on an outgoing call made inside this
+         * request: trace id, the span id above, and flags. With
+         * OTEL_ENABLED=true their last bit says whether the server's sampler
+         * sampled the request (`-01`) or not (`-00`); with TRACE_CONTEXT=true
+         * alone it is the incoming parent's, and `-00` for a new trace.
+         * $_SERVER carries the same value as OXPHP_TRACEPARENT.
+         */
+        public function traceparent(): string;
     }
 
     /**
      * Mutable key-value container for request attributes.
      *
      * Used by middleware to attach data to the request (auth user, locale,
-     * route parameters, etc.). Per-request, shared between Fibers.
+     * route parameters, etc.). Lives on the Request object it was taken from,
+     * and reaches as far as that object is passed — see
+     * RequestInterface::attributes().
      */
     interface AttributesInterface
     {
@@ -733,6 +1025,12 @@ namespace OxPHP\Http {
         public function file(string $name): ?UploadedFileInterface {}
         public function files(?string $name = null): array {}
         public function ip(): string {}
+        public function remotePort(): int {}
+        public function scriptName(): string {}
+        public function scriptFilename(): string {}
+        public function pathInfo(): ?string {}
+        public function deniedPattern(): ?string {}
+        public function traceContext(): ?TraceContextInterface {}
         public function startTime(bool $asFloat = false): int|float {}
         public function attributes(): AttributesInterface {}
         public function session(): ?SessionInterface {}
@@ -758,7 +1056,16 @@ namespace OxPHP\Http {
         public function tmpPath(): string {}
         public function error(): int {}
         public function isValid(): bool {}
-        public function moveTo(string $path): bool {}
+        public function moveTo(string $destination): bool {}
+    }
+
+    /** @internal Native implementation — use TraceContextInterface for type hints. */
+    final class TraceContext implements TraceContextInterface
+    {
+        public function traceId(): string {}
+        public function spanId(): string {}
+        public function parentSpanId(): ?string {}
+        public function traceparent(): string {}
     }
 
     /** @internal Native implementation — use AttributesInterface for type hints. */
@@ -782,7 +1089,9 @@ namespace OxPHP\Http\Exception {
      * No active HTTP request in this context.
      *
      * Base class for all request-context exceptions.
-     * Thrown by oxphp_http_request() when called outside a request lifecycle.
+     * Thrown by oxphp_http_request() when called outside a request lifecycle,
+     * and by a Request method called while a request other than the one the
+     * object was created in is being served.
      */
     class NoActiveRequestException extends \RuntimeException {}
 
@@ -916,7 +1225,7 @@ namespace OxPHP\Async {
         public function __toString(): string {}
 
         /** @throws BorrowException Always. */
-        public function __debugInfo(): ?array {}
+        public function __debugInfo(): array {}
 
         /** @throws BorrowException Always. */
         public function jsonSerialize(): mixed {}
@@ -930,6 +1239,13 @@ namespace OxPHP\Decorator {
      * Implement this interface and register with oxphp_register_decorator()
      * to intercept function/method calls via PHP 8+ attributes.
      *
+     * An exception thrown by before() refuses the call: the function does not
+     * run, and the caller receives that exception. after() is called once the
+     * call returns or throws, on each decorator whose before() completed, and
+     * not for a call that exit() or a fatal error ends. When the call returned,
+     * an exception from after() reaches the caller, and the decorators
+     * declared before the one that threw get no after().
+     *
      * @example
      * #[Attribute(Attribute::TARGET_FUNCTION | Attribute::TARGET_METHOD)]
      * class Timer implements AttributeInterface {
@@ -937,7 +1253,7 @@ namespace OxPHP\Decorator {
      *         // called before the decorated function
      *     }
      *     public function after(Context $ctx): void {
-     *         // called after the decorated function
+     *         // called after the decorated function returns or throws
      *     }
      * }
      */
@@ -978,6 +1294,9 @@ namespace OxPHP\Decorator {
          * Get the arguments passed to the decorated function.
          *
          * Lazy: the array is built from zvals on demand. Zero cost if not called.
+         * Read in before() or after(), or in a Fiber they start or resume;
+         * read anywhere else (after the call has ended, on another thread, in
+         * another Fiber) the array is empty.
          *
          * @return array Indexed array of argument values
          */
@@ -1010,9 +1329,8 @@ namespace OxPHP\Decorator {
     class RejectedException extends \Exception {}
 
     /**
-     * Thrown when nested decorated calls exceed the decorator context
-     * stack depth (256 levels). Fails loud instead of silently corrupting
-     * decorator context for the overflowing frame.
+     * Refuses a decorated call made while 256 decorated calls are already
+     * open on the same stack (the request's, or a Fiber's).
      */
     class StackOverflowException extends \Exception {}
 }
@@ -1100,10 +1418,14 @@ namespace OxPHP\Shared {
      * Redis INCR. To synchronise other memory through the integer, use
      * {@see Atomic} (with an explicit {@see Ordering}).
      *
-     * @link docs/en/shared-state/shared-counter.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-counter.md
      */
     final class Counter implements Shareable
     {
+        /**
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
+         */
         public function __construct(int $initial = 0) {}
 
         /** Current value (atomic load). */
@@ -1141,10 +1463,14 @@ namespace OxPHP\Shared {
      * only when you can prove it correct. A disallowed ordering for a given
      * method throws {@see InvalidOrderingException}.
      *
-     * @link docs/en/shared-state/shared-atomic.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-atomic.md
      */
     final class Atomic implements Shareable
     {
+        /**
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
+         */
         public function __construct(int $initial = 0) {}
 
         /**
@@ -1207,10 +1533,14 @@ namespace OxPHP\Shared {
      * circuit-breaker state, shutdown signals, one-shot init markers — any
      * single cross-worker yes/no switch.
      *
-     * @link docs/en/shared-state/shared-flag.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-flag.md
      */
     final class Flag implements Shareable
     {
+        /**
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
+         */
         public function __construct(bool $initial = false) {}
 
         /**
@@ -1258,7 +1588,7 @@ namespace OxPHP\Shared {
      * expensive singletons) where every worker may race to request
      * the value on first touch.
      *
-     * @link docs/en/shared-state/shared-once.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-once.md
      */
     /**
      * @template T
@@ -1269,6 +1599,8 @@ namespace OxPHP\Shared {
          * @param Once\FailureMode $onFactoryError What happens to OTHER callers
          *        if a `getOrInit()` factory throws. Default `Reset` (retryable);
          *        `Poison` makes the cell terminally unusable.
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
          */
         public function __construct(
             Once\FailureMode $onFactoryError = Once\FailureMode::Reset
@@ -1331,8 +1663,8 @@ namespace OxPHP\Shared {
      *
      * Three method variants encode the wait policy explicitly:
      *
-     *   - {@see withLock()}        — block until acquired (forever, or
-     *     fiber cancellation).
+     *   - {@see withLock()}        — block until acquired; the wait ends
+     *     early only when the request or async task is being ended.
      *   - {@see tryWithLock()}     — non-blocking; throws
      *     {@see ContentionException} if the lock is held.
      *   - {@see withLockTimeout()} — bounded wait; throws
@@ -1348,18 +1680,25 @@ namespace OxPHP\Shared {
      * throws {@see CorruptedMutexException}. There is no API to clear
      * corruption — discard the instance and create a new one.
      *
-     * @link docs/en/shared-state/shared-mutex.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-mutex.md
      */
     final class Mutex implements Shareable
     {
-        /** @param mixed $initial Starting value. */
+        /**
+         * @param mixed $initial Starting value.
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
+         */
         public function __construct(mixed $initial = null) {}
 
         /**
-         * Acquire the lock (waiting forever, or until the request fiber
-         * is cancelled), invoke `$fn` with the stored value (mutable by
-         * reference), and release. Returns `$fn`'s return value.
+         * Acquire the lock (waiting with no bound of its own — the wait
+         * ends early only when the request or async task is being ended,
+         * e.g. by max_execution_time), invoke `$fn` with the stored value
+         * (mutable by reference), and release. Returns `$fn`'s return value.
          *
+         * @throws \OxPHP\Async\AsyncException If the async task the call
+         *         runs in is cancelled while it waits.
          * @throws CorruptedMutexException If a prior closure invocation
          *         crashed via Rust panic and left the mutex unusable.
          * @throws DeadlockException If a wait-for cycle is detected.
@@ -1413,7 +1752,7 @@ namespace OxPHP\Shared {
      *   - (bare)        block forever (or until the request fiber is cancelled)
      *   - `*Timeout`    bounded wait, `int $ms > 0`
      *
-     * @link docs/en/shared-state/shared-channel.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-channel.md
      */
     final class Channel implements Shareable, \Countable
     {
@@ -1421,7 +1760,9 @@ namespace OxPHP\Shared {
          * @param int $capacity Maximum queued values (>= 1).
          * @throws TypeException If `$capacity` is not a positive int.
          * @throws CapacityException If the requested capacity's slot array
-         *         would exceed `SHARED_MAX_CHANNEL_BYTES` (default 64 MiB).
+         *         would exceed `SHARED_MAX_CHANNEL_BYTES` (default 64 MiB),
+         *         or creating the object would exceed `SHARED_MAX_ENTRIES`
+         *         or `SHARED_MAX_BYTES`.
          */
         public function __construct(int $capacity) {}
 
@@ -1430,7 +1771,19 @@ namespace OxPHP\Shared {
         /** Non-blocking receive. Returns Ok / Empty / Closed. */
         public function tryRecv(): Channel\RecvResult {}
 
-        /** Block until a value arrives or the channel closes. */
+        /**
+         * Block until a value arrives or the channel closes.
+         *
+         * @throws SharedException If the channel is empty and open and the call is made
+         *         where a worker-mode request or an `oxphp_async()` task cannot
+         *         be suspended — where a fiber switch is refused, or in the
+         *         cleanup a worker runs as a request ends — or, outside any
+         *         request or task, by code a worker-mode worker or an
+         *         `oxphp_async()` worker thread runs between the ones it serves,
+         *         such as a destructor. A wait there would hold the thread, and
+         *         the other end could be a request parked on it; use
+         *         `recvTimeout()` there.
+         */
         public function recv(): Channel\RecvResult {}
 
         /**
@@ -1456,6 +1809,9 @@ namespace OxPHP\Shared {
          *
          * @throws ValueTooLargeException If `$value`'s serialised size exceeds
          *         the per-value cap (`SHARED_MAX_VALUE_SIZE`, default 1 MiB).
+         * @throws SharedException If the channel is full and the call is made
+         *         where the code running cannot be suspended, as for
+         *         {@see recv()}; use `sendTimeout()` there.
          */
         public function send(mixed $value): Channel\SendResult {}
 
@@ -1495,7 +1851,7 @@ namespace OxPHP\Shared {
         // ── Lifecycle ──────────────────────────────────────────────
 
         /** Close the channel. Subsequent sends produce SendResult::Closed. */
-        public function close(): bool {}
+        public function close(): void {}
 
         /** Whether the channel is closed. */
         public function isClosed(): bool {}
@@ -1522,7 +1878,7 @@ namespace OxPHP\Shared {
      * rejected with {@see CycleException}. `maxEntries` is an approximate
      * per-instance ceiling.
      *
-     * @link docs/en/shared-state/shared-map.md
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-map.md
      */
     final class Map implements Shareable
     {
@@ -1531,6 +1887,8 @@ namespace OxPHP\Shared {
          *        OOM-safety, or null for unbounded (still bounded by the
          *        process-global `SHARED_MAX_ENTRIES` budget). Must be > 0;
          *        0 or negative throws {@see TypeException}.
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
          */
         public function __construct(?int $maxEntries = null) {}
 
@@ -1639,19 +1997,37 @@ namespace OxPHP\Shared {
      * eviction.
      *
      * Factory runs lazily on first acquire; destroy (if provided) runs on
-     * slot eviction or pool shutdown. `maxSize` is a hard budget — once it
+     * the thread holding a slot, while PHP code runs there: on eviction, or
+     * when the pool goes away on that thread. It does not run at server
+     * stop — in worker mode call evict() after oxphp_worker() returns for
+     * that. `maxSize` is a hard budget — once it
      * is reached, acquire waits for a free slot (see the namespace-level
      * timeout convention).
      *
-     * @link docs/en/shared-state/shared-pool.md
+     * Factory and destroy belong to the request that created the pool: in
+     * worker mode the worker's script, in an `oxphp_async()` task the task
+     * thread's request. Once that request has begun to shut down, no other
+     * thread calls them: an acquire that has to make a new slot throws
+     * ClosedException, and slots other threads destroy go without destroy.
+     * A pool bound to a name gets new ones from the next
+     * Registry::pool() or Registry::global() call for that name.
+     *
+     * Outside worker mode a pool that a request creates lasts only as long
+     * as that request: only that request can acquire from it, and when it
+     * ends the pool closes and PHP frees the objects still idle in it
+     * without calling destroy.
+     *
+     * @link https://github.com/oxphp/oxphp/blob/v0.18.0/docs/shared-state/shared-pool.md
      */
     final class Pool implements Shareable
     {
         /**
          * @param callable      $factory       Creates a pooled resource. Receives no arguments; must return an object.
-         * @param callable|null $destroy       Called with the resource on eviction/shutdown.
+         * @param callable|null $destroy       Called with the resource on eviction, or when the pool goes away, on the thread holding it while PHP code runs there (not at server stop, and outside worker mode not for slots still idle when the creating request ends).
          * @param int           $maxSize       Hard budget of live slots; must be > 0 (default 32).
          * @param int           $idleTimeoutMs Idle ms before a slot is eligible for eviction; 0 disables eviction (default 300_000).
+         * @throws CapacityException If creating the object would exceed
+         *         `SHARED_MAX_ENTRIES` or `SHARED_MAX_BYTES`.
          */
         public function __construct(
             callable $factory,
@@ -1660,10 +2036,19 @@ namespace OxPHP\Shared {
             int $idleTimeoutMs = 300_000,
         ) {}
 
-        /** Acquire a slot, waiting forever. Always returns a Handle. */
+        /**
+         * Acquire a slot, waiting forever. Always returns a Handle.
+         *
+         * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
+         * @throws \OxPHP\Async\AsyncException If the async task the call runs in is cancelled while the wait is suspended.
+         */
         public function acquire(): Pool\Handle {}
 
-        /** Non-blocking acquire. Returns a Handle, or null if the pool is saturated. */
+        /**
+         * Non-blocking acquire. Returns a Handle, or null if the pool is saturated.
+         *
+         * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
+         */
         public function tryAcquire(): ?Pool\Handle {}
 
         /**
@@ -1671,6 +2056,8 @@ namespace OxPHP\Shared {
          *
          * @throws OperationTimeoutException On deadline expiry (extends Async\AsyncException, NOT SharedException).
          * @throws TypeException If `$ms <= 0`.
+         * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
+         * @throws \OxPHP\Async\AsyncException If the async task the call runs in is cancelled while the wait is suspended.
          */
         public function acquireTimeout(int $ms): Pool\Handle {}
 
@@ -1678,6 +2065,9 @@ namespace OxPHP\Shared {
          * Scope-guard: acquire (forever), invoke `$body($resource)` with the
          * raw pooled resource, and release the slot afterward — even if
          * `$body` throws. Returns whatever `$body` returns.
+         *
+         * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
+         * @throws \OxPHP\Async\AsyncException If the async task the call runs in is cancelled while the wait is suspended.
          */
         public function with(callable $body): mixed {}
 
@@ -1686,13 +2076,15 @@ namespace OxPHP\Shared {
          *
          * @throws OperationTimeoutException On deadline expiry.
          * @throws TypeException If `$ms <= 0`.
+         * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
+         * @throws \OxPHP\Async\AsyncException If the async task the call runs in is cancelled while the wait is suspended.
          */
         public function withTimeout(callable $body, int $ms): mixed {}
 
         /** Point-in-time snapshot of pool counters. */
         public function stats(): Pool\Stats {}
 
-        /** Force-evict all idle slots reachable from this worker now. Returns the count. */
+        /** Force-evict all idle slots of the calling thread now. Returns the count. */
         public function evict(): int {}
 
         /** Registry ID for this instance. */
@@ -1707,7 +2099,10 @@ namespace OxPHP\Shared {
      *
      * Get-or-create semantics: the factory runs **exactly once** per
      * successful bind (block-losers across worker threads). On hit, the
-     * factory is ignored. The bound entry is pinned for the process
+     * factory is ignored, except by {@see pool()} and {@see global()} for
+     * a `Shared\Pool` whose factory belonged to a request that has ended:
+     * they run it and give the bound pool the factory and destroy of the
+     * pool it returns. The bound entry is pinned for the process
      * lifetime — invalidate by mutating in place (`$map->clear()`,
      * `$counter->set(0)`) or unbind the namespace key with `remove()`.
      *
@@ -1715,6 +2110,7 @@ namespace OxPHP\Shared {
      * collapses the per-worker bootstrap pattern into one shared
      * instance; in traditional mode it survives across requests, giving
      * APCu-style same-host coordination without an external store.
+     * `Shared\Pool` is the exception there: see {@see pool()}.
      *
      * @see Shareable
      */
@@ -1727,9 +2123,10 @@ namespace OxPHP\Shared {
          *
          * The exception set is identical for every typed method
          * (`counter`, `atomic`, `flag`, `once`, `mutex`, `channel`,
-         * `pool`) and for `global` (which never raises `TypeException`).
-         * The list is documented once here and elided on the siblings
-         * to keep the stub readable.
+         * `pool`) and for `global` (which never raises `TypeException`),
+         * apart from the refusal of a pool outside worker mode noted on
+         * {@see pool()} and {@see global()}. The list is documented once
+         * here and elided on the siblings to keep the stub readable.
          *
          * @throws TypeException If `$key` is bound to a different
          *                       Shared type, the factory returned the
@@ -1769,14 +2166,40 @@ namespace OxPHP\Shared {
         /** Typed get-or-create for `Shared\Channel`. See {@see map()} for the full exception list. */
         public static function channel(string $key, callable $factory): Channel {}
 
-        /** Typed get-or-create for `Shared\Pool`. See {@see map()} for the full exception list. */
+        /**
+         * Typed get-or-create for `Shared\Pool`. See {@see map()} for the full exception list.
+         *
+         * On a hit on a pool whose factory belonged to a request that has
+         * ended, runs `$factory()` and gives the bound pool the factory
+         * and destroy of the pool it returns, not its `maxSize` or
+         * `idleTimeoutMs`, when the calling request created that pool;
+         * returns the bound pool. {@see global()} does the same.
+         *
+         * @throws SharedException When called from an HTTP request served
+         *                         without worker mode, before the factory
+         *                         runs and whether or not `$key` is bound:
+         *                         a pool a request creates there lasts
+         *                         only as long as that request. Also when the
+         *                         factory returns a pool the calling thread
+         *                         may not use, such as one a request handed
+         *                         to a task.
+         */
         public static function pool(string $key, callable $factory): Pool {}
 
         /**
          * Untyped escape hatch. Returns whatever is bound under `$key`
          * (no type guard). On miss, runs `$factory()` which must return
-         * any `Shareable`. Does NOT raise `TypeException` on hit; every
+         * any `Shareable`. Does NOT raise `TypeException` on hit, except
+         * on a pool whose factory belonged to a request that has ended:
+         * there it runs `$factory()` as {@see pool()} does, and throws
+         * `TypeException` when that returns anything but a pool. Every
          * other exception from {@see map()} still applies.
+         *
+         * @throws SharedException When called from an HTTP request served
+         *                         without worker mode and `$factory()`
+         *                         returns a `Shared\Pool`, or when it returns
+         *                         a pool the calling thread may not use; see
+         *                         {@see pool()}.
          */
         public static function global(string $key, callable $factory): Shareable {}
 
@@ -1841,8 +2264,8 @@ namespace OxPHP\Shared {
     //          ├── TypeException
     //          │    └── CycleException
     //          ├── CapacityException
-    //          ├── ClosedException             (Channel / Once close paths)
-    //          ├── PoisonedException           (deprecated; Once only)
+    //          ├── ClosedException             (Pool acquires)
+    //          ├── PoisonedException           (Once Poison mode)
     //          ├── UninitializedException
     //          ├── InvalidOrderingException
     //          └── CorruptedMutexException
@@ -1869,16 +2292,30 @@ namespace OxPHP\Shared {
     class ValueTooLargeException extends SharedException {}
 
     /**
-     * A receive/send was attempted on a closed {@see Channel}, or a closed
-     * {@see Once} was accessed. (Pool surfaces this only on the internal
-     * shutdown-drain path; it is not part of Pool's user-facing surface,
-     * since Pool has no `close()`.)
+     * A {@see Pool} acquire — `acquire()`, `tryAcquire()`, `acquireTimeout()`,
+     * `with()` or `withTimeout()` — found the pool closed or out of reach.
+     * Stopping the server closes every pool that exists at that point.
+     * Outside worker mode a pool a request creates (or a script under
+     * `oxphp run`) serves only that request, and only until it ends; an
+     * acquire from any other request or from an `oxphp_async()` task throws
+     * this. In worker mode and in `oxphp_async()` tasks an acquire that has
+     * to make a new slot throws it once the request that created the pool
+     * has ended, since the factory belonged to that request — until
+     * {@see Registry::pool()} or {@see Registry::global()} gives a pool
+     * bound to a name a new one. A closed {@see Channel} does not throw it:
+     * it reports closure through {@see Channel\SendResult} and
+     * {@see Channel\RecvResult}, and `sendMany()` and `recvMany()` return a
+     * partial result.
      */
     class ClosedException extends SharedException {}
 
     /**
-     * @deprecated Once initializer panicked. Removed once Once migrates
-     *             to a Result-style API.
+     * A {@see Once} created with `Once\FailureMode::Poison` is poisoned for
+     * good once its factory throws or returns a value the cell cannot store;
+     * `get()`, `getOrInit()` and `trySet()` on it then throw this. The
+     * message names the class and message of that failure, and the code is
+     * its code when that is an int, 0 otherwise. A fatal error in the
+     * factory resets the cell instead of poisoning it.
      */
     class PoisonedException extends SharedException {}
 
@@ -2073,7 +2510,11 @@ namespace OxPHP\Shared\Pool {
         /** Slots currently checked out. */
         public function inUse(): int {}
 
-        /** Free slots ready to hand out. */
+        /**
+         * Free slots, counted across every thread. An acquire takes only
+         * those idle on its own thread: a slot idle on another worker or
+         * task thread is counted here but never handed to this caller.
+         */
         public function idle(): int {}
 
         /** Callers blocked in `acquire`. */
@@ -2099,9 +2540,12 @@ namespace OxPHP\Profile {
     /**
      * Whether profiling is actively capturing spans for this request.
      *
-     * Returns true only when the profiler is enabled *and* a profile is
-     * active (triggered by cookie / header / query / sample rate) and not
-     * paused. Cheap: two thread-local reads, no FFI hop.
+     * Returns true when a profile is active for this request — turned on by
+     * a trigger (header / sample rate) or by {@see start()}
+     * — and not stopped by {@see stop()}. With the profiler
+     * disabled (`PROFILER_ENABLED`) triggers are not checked and start()
+     * does nothing, so neither turns a profile on. Cheap: two thread-local
+     * reads.
      *
      * Use to gate expensive profile-only instrumentation (custom metrics,
      * debug-only attributes).
@@ -2116,10 +2560,16 @@ namespace OxPHP\Profile {
     /**
      * Enable profiling for the rest of the current request.
      *
-     * Sets the mode to "profile all" and clears any paused state. If a
+     * Sets the mode to "profile all" and undoes {@see stop()}. If a
      * profile was already running in a lower-detail mode, the span buffer
      * is reset (mid-request upgrade invariant). Call at most once per
      * request — the trigger at RINIT is the preferred entry point.
+     *
+     * No-op while the profiler is disabled (`PROFILER_ENABLED`): the profiler
+     * records nothing then, so it does not make {@see is_active()} return
+     * true. No-op inside a task started with {@see \oxphp_async()} as well:
+     * the task runs with no request of its own, so nothing would ever end a
+     * profile started there.
      */
     function start(): void {}
 
@@ -2130,32 +2580,29 @@ namespace OxPHP\Profile {
     function stop(): void {}
 
     /**
-     * Soft variant of {@see stop()} — identical semantics but documentary
-     * intent is "temporarily pause, will resume()". Pair with
-     * {@see resume()} around hot sections you don't care to profile.
+     * Attach a named marker event to the innermost open span: the calling
+     * function's, unless the profile left that call out (the event then
+     * goes to its nearest recorded caller, or to the request's span) or a
+     * call begun since the function was called is still open in a suspended
+     * Fiber (the latest such call then gets the event).
+     *
+     * No-op unless this request is being profiled ({@see is_active()}):
+     * spans APM records on its own get no marker. Visible in tracing UIs as
+     * a point event on the span timeline — use for significant moments
+     * (cache miss, retry attempt, validation step).
+     *
+     * @param string                   $label Marker name ("cache.miss", "retry.attempt")
+     * @param array<string,mixed>|null $attrs Optional key/value attributes (string-coerced)
      */
-    function pause(): void {}
-
-    /** Clear the paused flag. Inverse of {@see pause()}. */
-    function resume(): void {}
+    function mark(string $label, ?array $attrs = null): void {}
 
     /**
-     * Attach a named marker event to the topmost open span.
+     * Append `metric.<name> = <value>` to the attributes of the span
+     * {@see mark()} would attach its event to.
      *
-     * No-op when no span is open. Visible in tracing UIs as a point event
-     * on the span timeline — use for significant moments (cache miss,
-     * retry attempt, validation step).
-     *
-     * @param string              $label Marker name ("cache.miss", "retry.attempt")
-     * @param array<string,mixed> $attrs Optional key/value attributes (string-coerced)
-     */
-    function mark(string $label, array $attrs = []): void {}
-
-    /**
-     * Append `metric.<name> = <value>` to the current span's attributes.
-     *
-     * No-op when no span is open. Use for span-scoped measurements:
-     * payload size, cache hit ratio, queue depth at entry.
+     * No-op unless this request is being profiled ({@see is_active()}).
+     * Use for span-scoped measurements: payload size, cache hit ratio,
+     * queue depth at entry.
      */
     function metric(string $name, float $value): void {}
 }
@@ -2165,54 +2612,6 @@ namespace OxPHP\Profile {
 // ═══════════════════════════════════════════════════════════════
 
 namespace OxPHP\Profile {
-
-    /**
-     * Explicitly include a function / method / class in profile capture.
-     *
-     * Interacts with {@see Exclude} and the profile filter: when both are
-     * reachable, the most-specific attribute wins (method > class > file).
-     */
-    #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD | \Attribute::TARGET_CLASS)]
-    final class Profile
-    {
-        public function __construct() {}
-    }
-
-    /**
-     * Exclude a function / method / class from profile capture.
-     *
-     * Useful for hot-path helpers that would otherwise dominate the flame
-     * graph without adding signal.
-     */
-    #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD | \Attribute::TARGET_CLASS)]
-    final class Exclude
-    {
-        public function __construct() {}
-    }
-
-    /**
-     * Capture this function / method only at the given sampling rate.
-     *
-     * @param float $rate Value in [0.0, 1.0]; e.g. 0.1 = 10 % of calls.
-     */
-    #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD)]
-    final class Sample
-    {
-        public function __construct(public readonly float $rate) {}
-    }
-
-    /**
-     * Attach a static key/value tag to every span produced by the
-     * decorated target. Repeatable — multiple `#[Tag]` accumulate.
-     */
-    #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD | \Attribute::TARGET_CLASS | \Attribute::IS_REPEATABLE)]
-    final class Tag
-    {
-        public function __construct(
-            public readonly string $key,
-            public readonly string $value,
-        ) {}
-    }
 
     /**
      * Add a marker event at the entry of the decorated target.
@@ -2226,7 +2625,7 @@ namespace OxPHP\Profile {
     }
 
     /**
-     * Emit a `slow.call` marker if the decorated call exceeds `$ms`
+     * Emit a `slow` marker if the decorated call exceeds `$ms`
      * wall-clock milliseconds.
      */
     #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD)]
@@ -2236,7 +2635,7 @@ namespace OxPHP\Profile {
     }
 
     /**
-     * Emit a `memory.spike` marker if the decorated call grows PHP's
+     * Emit a `memory_spike` marker if the decorated call grows PHP's
      * memory usage by more than `$kb` kilobytes.
      */
     #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD)]
@@ -2246,6 +2645,8 @@ namespace OxPHP\Profile {
     }
 }
 
+namespace {
+
 // ═══════════════════════════════════════════════════════════════
 //  OxPHP APM — Functions & Attribute
 // ═══════════════════════════════════════════════════════════════
@@ -2253,8 +2654,10 @@ namespace OxPHP\Profile {
 /**
  * Execute a callback inside a child span. The span is automatically
  * closed when the callback returns or throws. On exception, the span
- * is marked as error with an exception event, then the exception
- * is re-thrown.
+ * is marked as error with an exception event carrying exception.type
+ * and exception.message, then the exception is re-thrown. No
+ * exception.stacktrace is recorded — call oxphp_apm_error() explicitly
+ * where the trace is worth a re-entry into PHP.
  *
  * When APM is disabled (OTEL_APM_ENABLED != true): calls $callback
  * directly with no overhead. $span_id passed to callback is 0.
@@ -2263,6 +2666,14 @@ namespace OxPHP\Profile {
  * @param callable $callback   Receives (int $span_id) as argument
  * @param array    $attributes Initial span attributes ['key' => 'value']
  * @return mixed   Return value of $callback
+ * @throws TypeError if $callback is not callable. An exception raised while
+ *         resolving $callback (a throwing autoloader behind a 'Cls::method'
+ *         string, an error handler that throws on the deprecation notice for
+ *         'self::method') propagates as itself instead, and $callback does
+ *         not run.
+ * @throws \TypeError If another argument is not of its parameter's type,
+ *         whether or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  *
  * @example
  * $user = oxphp_apm_trace('user.fetch', function(int $span) use ($id) {
@@ -2270,7 +2681,7 @@ namespace OxPHP\Profile {
  *     return User::find($id);
  * });
  */
-function oxphp_apm_trace(string $name, callable $callback, array $attributes = []): mixed {}
+function oxphp_apm_trace(string $name, callable $callback, ?array $attributes = null): mixed {}
 
 /**
  * Start a new child span manually. Returns a span ID that MUST be
@@ -2279,9 +2690,13 @@ function oxphp_apm_trace(string $name, callable $callback, array $attributes = [
  *
  * When APM is disabled: returns 0. All functions accept 0 as no-op.
  *
- * @param string $name       Span name
- * @param array  $attributes Initial span attributes
+ * @param string     $name       Span name
+ * @param array|null $attributes Initial span attributes
  * @return int   Span ID (local to this request, not the OTel span ID)
+ *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  *
  * @example
  * $span = oxphp_apm_start('payment.charge', ['provider' => 'stripe']);
@@ -2291,7 +2706,7 @@ function oxphp_apm_trace(string $name, callable $callback, array $attributes = [
  *     oxphp_apm_end($span);
  * }
  */
-function oxphp_apm_start(string $name, array $attributes = []): int {}
+function oxphp_apm_start(string $name, ?array $attributes = null): int {}
 
 /**
  * Close a span opened by oxphp_apm_start().
@@ -2301,6 +2716,9 @@ function oxphp_apm_start(string $name, array $attributes = []): int {}
  * attribute.
  *
  * @param int $span_id Span ID from oxphp_apm_start()
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  */
 function oxphp_apm_end(int $span_id): void {}
 
@@ -2317,6 +2735,10 @@ function oxphp_apm_end(int $span_id): void {}
  * @param mixed    $value    Attribute value
  * @param int|null $span_id  Target span, or null for current span
  *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
+ *
  * @example
  * oxphp_apm_attribute('order.total', 99.99);
  * oxphp_apm_attribute('cache.hit', true, $outer_span);
@@ -2329,14 +2751,18 @@ function oxphp_apm_attribute(string $key, mixed $value, ?int $span_id = null): v
  * Events are visible in tracing UIs as markers on the span timeline.
  * Use for noteworthy moments: cache misses, retries, validations.
  *
- * @param string   $name       Event name ("cache.miss", "retry.attempt")
- * @param array    $attributes Event attributes ['attempt' => 3]
- * @param int|null $span_id    Target span, or null for current span
+ * @param string     $name       Event name ("cache.miss", "retry.attempt")
+ * @param array|null $attributes Event attributes ['attempt' => 3]
+ * @param int|null   $span_id    Target span, or null for current span
+ *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  *
  * @example
  * oxphp_apm_event('cache.miss', ['key' => 'user:session:abc']);
  */
-function oxphp_apm_event(string $name, array $attributes = [], ?int $span_id = null): void {}
+function oxphp_apm_event(string $name, ?array $attributes = null, ?int $span_id = null): void {}
 
 /**
  * Record an exception on a span. Adds an "exception" event with
@@ -2345,10 +2771,16 @@ function oxphp_apm_event(string $name, array $attributes = [], ?int $span_id = n
  *
  * The span is NOT closed -- use in catch blocks to record the error
  * while continuing execution. Inside oxphp_apm_trace() callbacks,
- * exceptions are recorded automatically.
+ * exceptions are recorded automatically, but without a stacktrace;
+ * call this explicitly where the stacktrace is worth the cost.
  *
- * @param \Throwable $exception The caught exception
- * @param int|null   $span_id   Target span, or null for current span
+ * @param mixed    $exception A Throwable, or a string recorded as the message of
+ *                            an "Error"; the span is marked errored either way
+ * @param int|null $span_id   Target span, or null for current span
+ *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  *
  * @example
  * try {
@@ -2357,21 +2789,21 @@ function oxphp_apm_event(string $name, array $attributes = [], ?int $span_id = n
  *     oxphp_apm_error($e);
  * }
  */
-function oxphp_apm_error(\Throwable $exception, ?int $span_id = null): void {}
+function oxphp_apm_error(mixed $exception, ?int $span_id = null): void {}
 
 /**
  * Set span status explicitly.
- *
- * OXPHP_APM_OK (0): operation succeeded.
- * OXPHP_APM_ERROR (1): operation failed.
  *
  * Default status is "Unset" -- OTel infers from context.
  * Use Error without oxphp_apm_error() for business logic failures
  * that aren't exceptions.
  *
- * @param int         $code        OXPHP_APM_OK or OXPHP_APM_ERROR
+ * @param int         $code        0 = Unset, 1 = Ok, 2 = Error
  * @param string|null $description Optional status description
  * @param int|null    $span_id     Target span, or null for current span
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  */
 function oxphp_apm_status(int $code, ?string $description = null, ?int $span_id = null): void {}
 
@@ -2382,25 +2814,33 @@ function oxphp_apm_status(int $code, ?string $description = null, ?int $span_id 
  * tracing context without accessing superglobals.
  *
  * @return string Trace ID, or "" if tracing is disabled
+ * @throws \ArgumentCountError If called with any argument
  */
 function oxphp_apm_trace_id(): string {}
 
 /**
  * Get the span ID of the current active span (16 hex chars).
  *
- * Use for building traceparent headers in manual HTTP calls.
+ * To pass the trace on in an outgoing call, send oxphp_apm_header(): it
+ * carries the request's trace flags, which a header built from this ID
+ * cannot know.
  *
  * @return string Span ID, or "" if no active span
+ * @throws \ArgumentCountError If called with any argument
  */
 function oxphp_apm_span_id(): string {}
 
 /**
  * Build a W3C traceparent header value for the current trace context.
  *
- * Format: "00-{trace_id}-{span_id}-01"
- * Uses the current active span's ID for propagation.
+ * Format: "00-{trace_id}-{span_id}-{flags}", the span being the innermost
+ * open one or, with none open, the request's own span. `{flags}` are the
+ * request's trace flags: with OTEL_ENABLED=true, `01` when the sampler
+ * sampled the request and `00` when it did not.
  *
  * @return string Formatted traceparent, or "" if tracing is disabled
+ *
+ * @throws \ArgumentCountError If called with any argument
  *
  * @example
  * $response = file_get_contents('https://api.example.com', false,
@@ -2411,11 +2851,33 @@ function oxphp_apm_span_id(): string {}
  */
 function oxphp_apm_header(): string {}
 
-/** Span status: operation succeeded. */
-define('OXPHP_APM_OK', 0);
+/**
+ * Set the route template of the current request: the route as the router
+ * matched it, with a placeholder for each part that varies, such as
+ * "/users/{id}". With OTEL_ENABLED=true it names the request's span
+ * "{method} {route}" and becomes its http.route attribute; with no route set,
+ * the span is named "{method} {path}".
+ *
+ * Recorded whether or not APM is enabled: OTEL_APM_ENABLED does not apply.
+ * The last call before the response leaves wins, and an empty string takes
+ * the route back. A call made once the response has left, after
+ * oxphp_finish_request() or once a stream started, is not used. A route that
+ * carries an id or anything else that varies per request defeats its purpose:
+ * every distinct value becomes a span name of its own.
+ *
+ * @param string $route Route template, e.g. "/users/{id}"; one longer than
+ *                      512 bytes is cut
+ *
+ * @throws \TypeError If $route is not a string, null and Stringable objects
+ *                    included, whether or not strict_types is declared
+ * @throws \ArgumentCountError If called with other than one argument
+ *
+ * @example
+ * oxphp_apm_route('/users/{id}');
+ */
+function oxphp_apm_route(string $route): void {}
 
-/** Span status: operation failed. */
-define('OXPHP_APM_ERROR', 1);
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  OxPHP\Apm — Trace Attribute
@@ -2450,7 +2912,7 @@ namespace OxPHP\Apm {
      * }
      */
     #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD)]
-    final class Trace implements \OxPHP\Decorator\AttributeInterface
+    final class Trace
     {
         /**
          * @param string|null $name Span name. null = "{Class}::{method}" or "{function}"
@@ -2458,9 +2920,6 @@ namespace OxPHP\Apm {
         public function __construct(
             public readonly ?string $name = null,
         ) {}
-
-        public function before(\OxPHP\Decorator\Context $ctx): void {}
-        public function after(\OxPHP\Decorator\Context $ctx): void {}
     }
 }
 
@@ -2479,27 +2938,32 @@ namespace OxPHP\Server {
      * Exception\InvalidServeContextException.
      *
      * Stateless wrapper — every method reads from Rust thread-local state via
-     * FFI at call time. No data is cached on the object. The class instance
-     * itself is a per-thread singleton: Worker::current() returns the same
-     * object throughout the worker thread's lifetime.
+     * FFI at call time. No data is cached on the object. Worker::current()
+     * returns one instance per PHP request: in worker mode the same object for
+     * the worker thread's whole lifetime, in traditional mode a new one for
+     * each HTTP request.
      */
     final class Worker
     {
         // ── Factory & mode predicate ──
 
         /**
-         * Returns the per-thread Worker singleton.
+         * Returns the Worker instance of the current PHP request.
          *
-         * The same instance is returned for every call within a given OS
-         * thread. Identity holds across requests in worker mode and across
-         * the single request in traditional mode.
+         * Every call a PHP request makes returns the same instance until
+         * OxPHP has finished with the request. In worker mode the worker's
+         * whole lifetime is one PHP request, so identity holds across the HTTP
+         * requests it serves; in traditional mode each HTTP request gets a new
+         * instance, and so does a call made once OxPHP has finished with the
+         * request — from a session save handler registered with
+         * session_set_save_handler($handler, false), for one.
          */
         public static function current(): self {}
 
         /**
          * Whether this thread is running in worker mode.
          *
-         * true  — long-lived PHP process, one bootstrap, many requests
+         * true  — long-lived worker thread, one bootstrap, many requests
          *         dispatched through serve().
          * false — traditional per-request lifecycle (php_request_startup /
          *         shutdown around each request).
@@ -2578,8 +3042,10 @@ namespace OxPHP\Server {
 
         /**
          * Mark this worker for graceful exit after the current request
-         * completes. The supervisor respawns a fresh worker, re-running
-         * the outer scope of the entry script.
+         * completes. The supervisor brings a fresh worker up in its place,
+         * re-running the outer scope of the entry script — on the pool's next
+         * scan for a static pool, and on a dynamic one only while the pool
+         * is at or below its minimum.
          *
          * Idempotent: subsequent calls are no-ops; the first call wins
          * and exitReason() reports 'scheduled'.
@@ -2597,9 +3063,11 @@ namespace OxPHP\Server {
 
         /**
          * Reason for the pending exit, or null when no exit is pending.
-         * One of: 'scheduled' (scheduleExit() was called), 'max_memory'
-         * (WORKER_MAX_MEMORY_MIB threshold crossed), 'error' (the worker
-         * loop bailed). Always null in traditional mode.
+         * One of: 'scheduled' (scheduleExit() was called, or the worker retired
+         * itself because requests ended by a fatal error, a time limit or a
+         * cancellation had left it holding too much memory), 'max_memory'
+         * (WORKER_MAX_MEMORY_MIB threshold crossed), 'error' (the worker loop bailed). Always null in
+         * traditional mode.
          */
         public function exitReason(): ?string {}
 
@@ -2634,7 +3102,7 @@ namespace OxPHP\Server\Exception {
     /**
      * Thrown when Worker::serve() is called outside worker mode.
      *
-     * In traditional mode there is no persistent process to host a loop —
+     * In traditional mode there is no persistent PHP state to host a loop —
      * each request runs the script once and exits. The application should
      * either enable worker mode (WORKER_MODE_ENABLED=true) or stop calling
      * serve() in traditional contexts.
